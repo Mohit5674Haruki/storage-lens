@@ -1,6 +1,8 @@
 # Storage Lens
 
-Run source\build.cmd on 64-bit Windows, then open the generated StorageLens.exe. The app opens the most recent C drive snapshot if available. Click **Scan now** to replace it. Click D to open its snapshot or start a first scan. Browse or paste a folder path and press Enter to scan only that folder. Nothing runs in the background after closing.
+Open StorageLens.exe on 64-bit Windows. The app opens the most recent C drive snapshot if available. Click **Scan now** to replace it. Click D to open its snapshot or start a first scan. Browse or paste a folder path and press Enter to scan only that folder. Nothing runs in the background after closing.
+
+Choose **Dark** or **Light** in the toolbar. Storage Lens remembers the choice and uses your Windows app theme before you choose one. Scan progress and storage bars follow your Windows animation preference.
 
 ## Find large items
 
@@ -40,6 +42,4 @@ Recycling checks metadata against the plan and requires an interactive Yes in Wi
 
 Drive snapshots store names, sizes, identifiers and timestamps locally in %LOCALAPPDATA%\StorageLens. No file contents are indexed. Close the app and remove the corresponding .bin there to discard a snapshot. Folder scans are memory-only.
 
-The build script compiles both executables with the Windows .NET Framework 4.x compiler. Close Storage Lens before rebuilding.
-
-
+Run source\build.cmd to rebuild both executables with the Windows .NET Framework 4.x compiler. Close Storage Lens before rebuilding.

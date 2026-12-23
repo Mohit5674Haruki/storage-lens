@@ -207,12 +207,34 @@ class Cache {
 
 #if GUI
 class Window:Form {
- Color navy=Color.FromArgb(23,38,59),teal=Color.FromArgb(0,113,106),muted=Color.FromArgb(81,99,118);
- DataGridView grid=new DataGridView();TextBox search=new TextBox(),location=new TextBox();
- Label status,summary,folder,detail;Button refresh,up,trash;List<Button> tabs=new List<Button>();
- string[] modes={"children","files","folders","types","skipped"};string mode="children",extension="",stamp="";
- Scan scan,working;Item at;List<Item> rows=new List<Item>();int sort=1;bool asc,busy;
- System.Windows.Forms.Timer delay=new System.Windows.Forms.Timer{Interval=250},tick=new System.Windows.Forms.Timer{Interval=200};
+ sealed class BufferedGrid : DataGridView {
+  public BufferedGrid(){DoubleBuffered=true;}
+ }
+ static readonly string[] Units={"B","KiB","MiB","GiB","TiB"};
+ const string PreferenceKey=@"Software\StorageLens";
+ Color textColor,muted,surface,header,selection,accent,track;
+ SolidBrush shareBrush,trackBrush;
+ readonly DataGridView grid=new BufferedGrid();
+ readonly TextBox search=new TextBox(),location=new TextBox();
+ readonly Panel progressTrack=new Panel(),progressFill=new Panel();
+ Label status,summary,folder,detail;
+ Button refresh,up,trash,theme,copy,reveal;
+ readonly List<Button> tabs=new List<Button>();
+ readonly string[] modes={"children","files","folders","types","skipped"};
+ string mode="children",extension="",stamp="";
+ Scan scan,working;
+ Item at;
+ List<Item> rows=new List<Item>();
+ int sort=1;
+ bool asc,busy,dark,rendering,loading;
+ volatile int renderVersion;
+ long shareTotal;
+ double shareProgress=1;
+ readonly Stopwatch motion=new Stopwatch(),shareMotion=new Stopwatch();
+ readonly System.Windows.Forms.Timer delay=new System.Windows.Forms.Timer{Interval=220};
+ readonly System.Windows.Forms.Timer tick=new System.Windows.Forms.Timer{Interval=200};
+ readonly System.Windows.Forms.Timer animation=new System.Windows.Forms.Timer{Interval=16};
+ bool AllowMotion {get{return SystemInformation.IsMenuAnimationEnabled&&!SystemInformation.HighContrast;}}
  T Place<T>(T c,int x,int y,int w,int h)where T:Control{c.SetBounds(x,y,w,h);Controls.Add(c);return c;}
  Label TextAt(string s,int x,int y,int w,int h,float size,bool bold=false){
   return Place(new Label{Text=s,Font=new Font("Segoe UI",size,bold?FontStyle.Bold:FontStyle.Regular),TextAlign=ContentAlignment.MiddleLeft,AutoEllipsis=true,UseMnemonic=false},x,y,w,h);
@@ -224,73 +246,173 @@ class Window:Form {
  void PinRight(Control c){c.Anchor=AnchorStyles.Top|AnchorStyles.Right;}
  void Stretch(Control c){c.Anchor=AnchorStyles.Top|AnchorStyles.Left|AnchorStyles.Right;}
  public Window(string start){
-  Text="Storage Lens";Font=new Font("Segoe UI",10);BackColor=Color.FromArgb(242,246,249);ForeColor=navy;
+  Text="Storage Lens";Font=new Font("Segoe UI",10);
+  string iconPath=Path.Combine(Application.StartupPath,"StorageLens.ico");
+  try{if(File.Exists(iconPath))Icon=new Icon(iconPath);}catch(IOException){}catch(ArgumentException){}
   ClientSize=new Size(1100,720);MinimumSize=new Size(1060,600);StartPosition=FormStartPosition.CenterScreen;
   TextAt("Storage Lens",22,12,200,44,20,true);
   int pos=230;
   foreach(var v in DriveInfo.GetDrives().Where(v=>v.DriveType==DriveType.Fixed&&v.IsReady).Take(3)){
    string p=v.Name;Btn(p.Substring(0,2),pos,19,47,()=>Start(p,true));pos+=51;
   }
-  Place(location,390,22,433,32);Stretch(location);location.Text=start;
+  Place(location,390,22,350,32);Stretch(location);location.Text=start;
   location.KeyDown+=(o,e)=>{if(e.KeyCode==Keys.Enter){e.SuppressKeyPress=true;Start(location.Text,false);}};
+  theme=Btn("Dark",748,18,79,ToggleTheme);PinRight(theme);
   PinRight(Btn("Browse…",835,18,103,delegate{using(var f=new FolderBrowserDialog{ShowNewFolderButton=false})if(f.ShowDialog()==DialogResult.OK)Start(f.SelectedPath,false);}));
-  refresh=Btn("Scan now",946,18,130,delegate{if(busy){if(working!=null)working.stop=true;}else Start(location.Text,false);});PinRight(refresh);refresh.BackColor=teal;refresh.ForeColor=Color.White;
+  refresh=Btn("Scan now",946,18,130,delegate{if(busy){if(working!=null)working.stop=true;}else Start(location.Text,false);});PinRight(refresh);
   summary=TextAt("Reading storage…",24,68,1050,40,16,true);Stretch(summary);
-  status=TextAt("",25,109,1050,28,10);Stretch(status);status.ForeColor=muted;
+  status=TextAt("",25,109,1050,28,10);Stretch(status);
+  Place(progressTrack,24,138,1052,3);Stretch(progressTrack);
+  progressTrack.Controls.Add(progressFill);progressTrack.Visible=false;
   int x=24,i=0;
   foreach(string n in new[]{"Browse","Largest files","Folders","File types","Skipped"}){
    string m=modes[i++];BtnTab(n,x,m);x+=123;
   }
   var sl=TextAt("Search",739,150,65,32,10);PinRight(sl);
-  Place(search,805,154,271,30);PinRight(search);search.TextChanged+=delegate{delay.Stop();delay.Start();};
+  Place(search,805,154,271,30);PinRight(search);search.TextChanged+=delegate{++renderVersion;delay.Stop();delay.Start();};
   delay.Tick+=delegate{delay.Stop();Render();};
   up=Btn("↑  Up",24,197,75,delegate{if(at!=null)Navigate(at.parent??at);});
   folder=TextAt("",110,197,965,34,10,true);Stretch(folder);
   Place(grid,24,241,1052,405);grid.Anchor=AnchorStyles.Left|AnchorStyles.Right|AnchorStyles.Top|AnchorStyles.Bottom;
   grid.ReadOnly=true;grid.AllowUserToAddRows=false;grid.AllowUserToDeleteRows=false;grid.RowHeadersVisible=false;
   grid.SelectionMode=DataGridViewSelectionMode.FullRowSelect;grid.MultiSelect=false;grid.VirtualMode=true;
-  grid.BackgroundColor=Color.White;grid.BorderStyle=BorderStyle.None;grid.CellBorderStyle=DataGridViewCellBorderStyle.SingleHorizontal;
-  grid.GridColor=BackColor;grid.EnableHeadersVisualStyles=false;grid.ColumnHeadersBorderStyle=DataGridViewHeaderBorderStyle.None;
-  grid.ColumnHeadersDefaultCellStyle.BackColor=navy;grid.ColumnHeadersDefaultCellStyle.ForeColor=Color.White;
-  grid.ColumnHeadersDefaultCellStyle.SelectionBackColor=navy;grid.ColumnHeadersHeight=37;grid.RowTemplate.Height=36;
-  grid.DefaultCellStyle.SelectionBackColor=Color.FromArgb(211,240,237);grid.DefaultCellStyle.SelectionForeColor=navy;
+  grid.BorderStyle=BorderStyle.None;grid.CellBorderStyle=DataGridViewCellBorderStyle.SingleHorizontal;
+  grid.EnableHeadersVisualStyles=false;grid.ColumnHeadersBorderStyle=DataGridViewHeaderBorderStyle.None;
+  grid.ColumnHeadersHeight=37;grid.RowTemplate.Height=36;
   grid.DefaultCellStyle.Padding=new Padding(6,0,6,0);
   foreach(string header in new[]{"Name","Allocated","Share","Logical","Files","Location / note"}){
    int k=grid.Columns.Add(header,header);var col=grid.Columns[k];col.Width=new[]{275,125,134,119,98,270}[k];
    col.SortMode=DataGridViewColumnSortMode.Programmatic;if(k==5)col.AutoSizeMode=DataGridViewAutoSizeColumnMode.Fill;
   }
   grid.CellValueNeeded+=(o,e)=>{if(e.RowIndex>=rows.Count)return;var a=rows[e.RowIndex];
-   switch(e.ColumnIndex){case 0:e.Value=(a.dir&&mode!="types"?"▸  ":"")+a.name;break;case 1:e.Value=Fmt(a.disk);break;case 3:e.Value=Fmt(a.size);break;case 4:e.Value=a.files.ToString("N0");break;case 5:e.Value=a.issue??(a.parent==null?"":a.parent.path);break;}};
+   switch(e.ColumnIndex){case 0:e.Value=(a.dir&&a.parent!=null?"▸  ":"")+a.name;break;case 1:e.Value=Fmt(a.disk);break;case 3:e.Value=Fmt(a.size);break;case 4:e.Value=a.files.ToString("N0");break;case 5:e.Value=a.issue??(a.parent==null?"":a.parent.path);break;}};
   grid.CellPainting+=PaintBar;
   grid.ColumnHeaderMouseClick+=(o,e)=>{if(e.ColumnIndex==5)return;asc=sort==e.ColumnIndex?!asc:e.ColumnIndex==0;sort=e.ColumnIndex;Render();};
   grid.CellDoubleClick+=(o,e)=>{if(e.RowIndex>=0)Open();};
   grid.KeyDown+=(o,e)=>{if(e.KeyCode==Keys.Enter){e.Handled=true;Open();}if(e.KeyCode==Keys.Back)up.PerformClick();};
   grid.SelectionChanged+=delegate{Details();};
   detail=TextAt("",24,652,664,59,9);detail.Anchor=AnchorStyles.Left|AnchorStyles.Right|AnchorStyles.Bottom;
-  var copy=Btn("Copy path",698,663,108,delegate{var a=Selected();if(a!=null&&mode!="types")Clipboard.SetText(a.path);});
-  var reveal=Btn("Show in Explorer",814,663,146,Reveal);
-  trash=Btn("Recycle…",968,663,108,Recycle);trash.ForeColor=Color.Firebrick;
+  copy=Btn("Copy path",698,663,108,delegate{var a=Selected();if(a!=null&&mode!="types")Clipboard.SetText(a.path);});
+  reveal=Btn("Show in Explorer",814,663,146,Reveal);
+  trash=Btn("Recycle…",968,663,108,Recycle);
   foreach(var b in new[]{copy,reveal,trash})b.Anchor=AnchorStyles.Right|AnchorStyles.Bottom;
   tick.Tick+=delegate{if(working!=null)status.Text="Scanning   "+working.count.ToString("N0")+" entries   /   "+working.folders.ToString("N0")+" folders";};
-  Shown+=delegate{Start(start,true);};FormClosing+=delegate{if(working!=null)working.stop=true;};
+  animation.Tick+=delegate{Animate();};
+  ApplyTheme(ReadTheme());
+  Details();
+  Shown+=delegate{Start(start,true);};
+  FormClosing+=delegate{++renderVersion;if(working!=null)working.stop=true;};
  }
  void BtnTab(string n,int x,string m){tabs.Add(Btn(n,x,148,119,delegate{mode=m;extension="";search.Clear();sort=1;asc=false;Render();}));}
- static string Fmt(long b){double f=b;int k=0;while(f>=1024&&k<4){f/=1024;k++;}return f.ToString(k==0?"N0":"N2")+" "+new[]{"B","KiB","MiB","GiB","TiB"}[k];}
+ static string Fmt(long b){double f=b;int k=0;while(f>=1024&&k<4){f/=1024;k++;}return f.ToString(k==0?"N0":"N2")+" "+Units[k];}
+ static bool ReadTheme(){
+  try {
+   object preference=Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\"+PreferenceKey,"Dark",null);
+   if(preference is int)return (int)preference!=0;
+   object windowsTheme=Microsoft.Win32.Registry.GetValue(
+    @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize","AppsUseLightTheme",1);
+   return windowsTheme is int&&(int)windowsTheme==0;
+  }catch(System.Security.SecurityException){return false;}
+ }
+ void ToggleTheme(){
+  ApplyTheme(!dark);
+  try{
+   using(var key=Microsoft.Win32.Registry.CurrentUser.CreateSubKey(PreferenceKey))
+    key.SetValue("Dark",dark?1:0);
+  }catch(IOException){}catch(UnauthorizedAccessException){}catch(System.Security.SecurityException){}
+ }
+ void ApplyTheme(bool useDark){
+  dark=useDark;
+  BackColor=dark?Color.FromArgb(17,23,32):Color.FromArgb(242,246,249);
+  surface=dark?Color.FromArgb(25,34,46):Color.White;
+  textColor=dark?Color.FromArgb(234,242,250):Color.FromArgb(23,38,59);
+  muted=dark?Color.FromArgb(169,189,209):Color.FromArgb(81,99,118);
+  header=dark?Color.FromArgb(32,45,62):Color.FromArgb(23,38,59);
+  selection=dark?Color.FromArgb(32,64,70):Color.FromArgb(211,240,237);
+  accent=dark?Color.FromArgb(95,221,200):Color.FromArgb(0,113,106);
+  track=dark?Color.FromArgb(59,77,95):Color.FromArgb(217,227,233);
+  ForeColor=textColor;
+  status.ForeColor=detail.ForeColor=muted;
+  theme.Text=dark?"Light":"Dark";
+  foreach(var input in new[]{location,search}){
+   input.BackColor=surface;input.ForeColor=textColor;input.BorderStyle=BorderStyle.FixedSingle;
+  }
+  foreach(Button button in Controls.OfType<Button>()){
+   button.BackColor=surface;button.ForeColor=textColor;
+   button.FlatAppearance.MouseOverBackColor=selection;
+   button.FlatAppearance.MouseDownBackColor=track;
+  }
+  trash.ForeColor=dark?Color.LightSalmon:Color.Firebrick;
+  refresh.BackColor=accent;refresh.ForeColor=dark?BackColor:Color.White;
+  refresh.FlatAppearance.MouseOverBackColor=dark?Color.FromArgb(125,235,216):Color.FromArgb(0,94,89);
+  grid.BackgroundColor=surface;grid.GridColor=BackColor;
+  grid.DefaultCellStyle.BackColor=surface;grid.DefaultCellStyle.ForeColor=textColor;
+  grid.DefaultCellStyle.SelectionBackColor=selection;grid.DefaultCellStyle.SelectionForeColor=textColor;
+  grid.ColumnHeadersDefaultCellStyle.BackColor=header;
+  grid.ColumnHeadersDefaultCellStyle.SelectionBackColor=header;
+  grid.ColumnHeadersDefaultCellStyle.ForeColor=Color.White;
+  grid.ColumnHeadersDefaultCellStyle.SelectionForeColor=Color.White;
+  progressTrack.BackColor=track;progressFill.BackColor=accent;
+  if(shareBrush!=null)shareBrush.Dispose();
+  if(trackBrush!=null)trackBrush.Dispose();
+  shareBrush=new SolidBrush(accent);trackBrush=new SolidBrush(track);
+  StyleTabs();
+  grid.Invalidate();
+ }
+ void StyleTabs(){
+  for(int i=0;i<tabs.Count;i++){
+   bool selected=modes[i]==mode;
+   tabs[i].BackColor=selected?header:surface;
+   tabs[i].ForeColor=selected?Color.White:textColor;
+  }
+ }
+ void SetLoading(bool active){
+  loading=active;
+  progressTrack.Visible=active;
+  if(active){motion.Restart();Animate();if(AllowMotion)animation.Start();}
+  else{motion.Stop();if(!shareMotion.IsRunning)animation.Stop();}
+ }
+ void Animate(){
+  if(loading){
+   int width=Math.Max(1,progressTrack.ClientSize.Width);
+   int segment=Math.Max(20,width/5);
+   int left=AllowMotion?(int)((width+segment)*(motion.ElapsedMilliseconds%1250)/1250.0)-segment:0;
+   progressFill.SetBounds(left,0,segment,progressTrack.Height);
+  }
+  if(shareMotion.IsRunning){
+   double elapsed=Math.Min(1,shareMotion.ElapsedMilliseconds/190.0);
+   shareProgress=1-Math.Pow(1-elapsed,3);
+   if(elapsed==1)shareMotion.Stop();
+   var column=grid.GetColumnDisplayRectangle(2,true);
+   if(column.Width>0)grid.Invalidate(column,false);
+  }
+  if((!loading||!AllowMotion)&&!shareMotion.IsRunning)animation.Stop();
+ }
  void PaintBar(object o,DataGridViewCellPaintingEventArgs e){
   if(e.RowIndex<0||e.ColumnIndex!=2||e.RowIndex>=rows.Count)return;
-  e.PaintBackground(e.CellBounds,true);var b=e.CellBounds;
-  long total=mode=="children"&&search.Text==""?at.disk:scan.root.disk;
-  double fraction=Math.Min(1,rows[e.RowIndex].disk/(double)Math.Max(1,total));
-  e.Graphics.FillRectangle(Brushes.Gainsboro,b.X+6,b.Y+15,60,6);
-  using(var brush=new SolidBrush(teal))e.Graphics.FillRectangle(brush,b.X+6,b.Y+15,(int)(60*fraction),6);
-  TextRenderer.DrawText(e.Graphics,fraction.ToString("0.#%"),Font,new Rectangle(b.X+68,b.Y,64,b.Height),navy,TextFormatFlags.VerticalCenter|TextFormatFlags.Right);e.Handled=true;
+  e.PaintBackground(e.CellBounds,true);
+  var b=e.CellBounds;
+  double fraction=Math.Min(1,Math.Max(0,rows[e.RowIndex].disk/(double)Math.Max(1,shareTotal)));
+  e.Graphics.FillRectangle(trackBrush,b.X+6,b.Y+15,60,6);
+  e.Graphics.FillRectangle(shareBrush,b.X+6,b.Y+15,(int)(60*fraction*shareProgress),6);
+  TextRenderer.DrawText(e.Graphics,fraction.ToString("0.#%"),Font,new Rectangle(b.X+68,b.Y,64,b.Height),
+   textColor,TextFormatFlags.VerticalCenter|TextFormatFlags.Right);
+  e.Handled=true;
+ }
+ protected override void Dispose(bool disposing){
+  if(disposing){
+   animation.Dispose();delay.Dispose();tick.Dispose();
+   if(shareBrush!=null)shareBrush.Dispose();
+   if(trackBrush!=null)trackBrush.Dispose();
+  }
+  base.Dispose(disposing);
  }
  async void Start(string p,bool cached){
   if(busy)return;
   try{
    p=Scan.Local(p);if(!Directory.Exists(p))throw new Exception("Folder not found.");
    busy=true;location.Text=p;location.Enabled=false;refresh.Text="Stop";trash.Enabled=false;
-   status.Text=cached?"Opening last scan…":"Starting scan…";tick.Start();
+   status.Text=cached?"Opening last scan…":"Starting scan…";tick.Start();SetLoading(true);
    Scan next=null;string note="";
    if(cached&&p.Length==3&&Cache.Stamp(p).Year>2000){
     try{stamp="Saved "+Cache.Stamp(p).ToString("g");next=await Task.Run(()=>Cache.Load(p));}catch{next=null;}
@@ -305,27 +427,73 @@ class Window:Form {
    status.Text=stamp+"   •   "+scan.errors.Count.ToString("N0")+" skipped   •   "+scan.links.ToString("N0")+" hard-link aliases"+(p.Length==3?"   •   "+Fmt(Math.Abs(used-at.disk))+" difference from drive usage":"")+note;
    Navigate(at);
   }catch(Exception e){status.Text=(scan==null?"":"Previous results retained. ")+e.Message;if(scan!=null)location.Text=scan.root.name;}
-  finally{tick.Stop();busy=false;working=null;refresh.Text="Scan now";location.Enabled=true;Details();}
+  finally{if(!IsDisposed){tick.Stop();SetLoading(false);busy=false;working=null;refresh.Text="Scan now";location.Enabled=true;Details();}}
  }
  void Navigate(Item d){at=d;mode="children";extension="";search.Clear();sort=1;asc=false;Render();}
- void Render(){
-  if(scan==null)return;delay.Stop();
-  for(int i=0;i<tabs.Count;i++){bool on=modes[i]==mode;tabs[i].BackColor=on?navy:Color.White;tabs[i].ForeColor=on?Color.White:navy;}
-  var q=scan.Rows(mode,at,search.Text);
-  if(extension!="")q=q.Where(f=>{int j=f.name.LastIndexOf('.');return (j<=0?"(no extension)":f.name.Substring(j)).Equals(extension,StringComparison.OrdinalIgnoreCase);});
-  grid.RowCount=0;
-  bool local=mode=="children"&&search.Text=="";
-  int limit=local?Math.Max(1,at.kids.Count):5000;
-  if(sort==0)rows=(asc?q.OrderBy(a=>a.name,StringComparer.OrdinalIgnoreCase):q.OrderByDescending(a=>a.name,StringComparer.OrdinalIgnoreCase)).Take(limit).ToList();
-  else rows=Scan.Top(q,limit,a=>sort==3?a.size:sort==4?a.files:a.disk,asc);
-  folder.Text=(local?at.path:scan.root.name+"   /   "+(extension!=""?extension:search.Text!=""?"Search results":tabs[modes.ToList().IndexOf(mode)].Text))+"     ·     "+rows.Count.ToString("N0")+(rows.Count==5000&&!local?" shown (limit)":" items");
-  up.Enabled=at.parent!=null||!local;
-  grid.RowCount=rows.Count;foreach(DataGridViewColumn c in grid.Columns)c.HeaderCell.SortGlyphDirection=c.Index==sort?(asc?SortOrder.Ascending:SortOrder.Descending):SortOrder.None;
-  grid.ClearSelection();grid.Invalidate();Details();
+ IEnumerable<Item> MatchingRows(Scan view,Item current,string viewMode,string query,string type,int version){
+  foreach(Item item in view.Rows(viewMode,current,"")){
+   if(version!=renderVersion)yield break;
+   if(query.Length>0&&item.name.IndexOf(query,StringComparison.OrdinalIgnoreCase)<0)continue;
+   if(type.Length>0){
+    int dot=item.name.LastIndexOf('.');
+    if(!(dot<=0?"(no extension)":item.name.Substring(dot)).Equals(type,StringComparison.OrdinalIgnoreCase))continue;
+   }
+   yield return item;
+  }
  }
- Item Selected(){return grid.CurrentCell!=null&&grid.CurrentCell.Selected&&grid.CurrentCell.RowIndex<rows.Count?rows[grid.CurrentCell.RowIndex]:null;}
+ async void Render(){
+  if(scan==null)return;
+  delay.Stop();
+  StyleTabs();
+  ++renderVersion;
+  if(rendering)return;
+  rendering=true;
+  Details();
+  try{
+   while(!IsDisposed){
+    int version=renderVersion;
+    Scan view=scan;Item current=at;
+    string viewMode=mode,query=search.Text,type=extension;
+    int column=sort;bool ascending=asc;
+    bool local=viewMode=="children"&&query.Length==0;
+    int limit=local?Math.Max(1,current.kids.Count):5000;
+    List<Item> result=await Task.Run(()=>{
+     IEnumerable<Item> matches=MatchingRows(view,current,viewMode,query,type,version);
+     if(column==0){
+      StringComparer comparer=StringComparer.OrdinalIgnoreCase;
+      return (ascending?matches.OrderBy(item=>item.name,comparer):matches.OrderByDescending(item=>item.name,comparer)).Take(limit).ToList();
+     }
+     return Scan.Top(matches,limit,item=>column==3?item.size:column==4?item.files:item.disk,ascending);
+    });
+    if(IsDisposed)return;
+    if(version!=renderVersion){
+     if(delay.Enabled)return;
+     continue;
+    }
+    grid.RowCount=0;
+    rows=result;
+    shareTotal=local?current.disk:view.root.disk;
+    folder.Text=(local?current.path:view.root.name+"   /   "+(type!=""?type:query!=""?"Search results":tabs[Array.IndexOf(modes,viewMode)].Text))
+     +"     ·     "+rows.Count.ToString("N0")+(rows.Count==5000&&!local?" shown (limit)":" items");
+    up.Enabled=current.parent!=null||!local;
+    shareProgress=AllowMotion&&rows.Count>0?0:1;
+    if(shareProgress==0){shareMotion.Restart();animation.Start();}
+    else shareMotion.Stop();
+    grid.RowCount=rows.Count;
+    foreach(DataGridViewColumn c in grid.Columns)
+     c.HeaderCell.SortGlyphDirection=c.Index==column?(ascending?SortOrder.Ascending:SortOrder.Descending):SortOrder.None;
+    grid.ClearSelection();grid.Invalidate();
+    break;
+   }
+  }finally{
+   rendering=false;
+   if(!IsDisposed)Details();
+  }
+ }
+ Item Selected(){return !rendering&&grid.CurrentCell!=null&&grid.CurrentCell.Selected&&grid.CurrentCell.RowIndex<rows.Count?rows[grid.CurrentCell.RowIndex]:null;}
  void Details(){
   if(detail==null)return;var a=Selected();
+  copy.Enabled=reveal.Enabled=a!=null&&mode!="types";
   trash.Enabled=!busy&&a!=null&&a.parent!=null&&a.issue==null;
   detail.Text=a==null?"Double-click a folder or file type to explore. Search matches names across the scan.":a.path+"\n"+a.disk.ToString("N0")+" allocated bytes   /   "+a.size.ToString("N0")+" logical bytes   "+a.issue;
  }
